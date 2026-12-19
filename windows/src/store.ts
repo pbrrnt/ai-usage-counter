@@ -2,12 +2,21 @@ import { create } from 'zustand'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow, PhysicalPosition, LogicalSize, currentMonitor } from '@tauri-apps/api/window'
-import type { ProviderID, ProviderState, AppState, AntigravityUsage, ProviderUsageResult, ExpandDir, ExpandSetting, HoverMode } from './types'
+import type { ProviderID, ProviderState, AppState, AntigravityUsage, ProviderUsageResult, ExpandDir, ExpandSetting, HoverMode, Theme } from './types'
 import { ALL_PROVIDERS } from './types'
-import { formatCountdown, formatResetLabel, formatClockTime } from './utils'
-import { checkProviderResets } from './resetNotify'
+import { formatCountdown, formatResetLabel, formatClockTime, loadJSON, saveJSON } from './utils'
+import { checkProviderResets, checkAntigravityResets, clearProviderTracking, saveTracking, sendUsageSummary } from './resetNotify'
+import { isDaytime } from './sunTimes'
+import { sendEsp32Snapshot } from './esp32Protocol'
 
 const COMPACT_HEIGHT = 44
+
+let refreshInFlight = false
+let refreshQueued = false
+// initWindow registers listeners/intervals it never tears down; React
+// StrictMode mounts twice in dev, so guard here rather than relying on
+// the caller's effect running once.
+let windowInitialized = false
 
 // The full size the overlay expands to (validated saved size, or layout default).
 function targetFullSize(twoCol: boolean): { w: number; h: number } {
@@ -87,14 +96,14 @@ function anchoredPos(
 interface Store extends AppState {
   showSettings: boolean
   visibleProviders: ProviderID[]
-  sessionTokenLimit: number
-  weeklyTokenLimit: number
   refreshInterval: number
   autoDim: boolean
   petIcon: string
   expandDirection: ExpandSetting
   autoResolved: ExpandDir
   hoverMode: HoverMode
+  theme: Theme
+  postalCode: string
 
   refreshAll: () => Promise<void>
   loadProviderAuthStates: () => Promise<void>
@@ -104,6 +113,8 @@ interface Store extends AppState {
   setOpacity: (v: number) => void
   setAutoDim: (v: boolean) => void
   setHoverMode: (v: HoverMode) => void
+  setTheme: (v: Theme) => void
+  setPostalCode: (v: string) => void
   setAlwaysOnTop: (v: boolean) => void
   setShowSettings: (v: boolean) => void
   setCompact: (v: boolean) => Promise<void>
@@ -112,8 +123,6 @@ interface Store extends AppState {
 
   setVisibleProviders: (ids: ProviderID[]) => void
   toggleProviderVisible: (id: ProviderID) => void
-  setSessionTokenLimit: (v: number) => void
-  setWeeklyTokenLimit: (v: number) => void
   setRefreshInterval: (v: number) => void
   setPetIcon: (v: string) => void
   cycleExpandDirection: () => void
@@ -129,6 +138,27 @@ const defaultProvider = (): ProviderState => ({
   usingLocal: false,
 })
 
+const PROVIDER_CACHE_KEY = 'providerCache'
+
+// Last-known usage, shown immediately on launch instead of a blank screen
+// while the real (slow — real hidden webview per provider) fetch is in
+// flight. Purely a cosmetic head start; refreshAll() overwrites it as soon
+// as fresh data lands, same as loadProviderAuthStates() already does for
+// authState.
+function loadProviderCache(): Record<ProviderID, ProviderState> | null {
+  const parsed = loadJSON<Record<ProviderID, ProviderState>>(PROVIDER_CACHE_KEY)
+  if (!parsed) return null
+  for (const id of ALL_PROVIDERS) {
+    const p = parsed[id]
+    if (p?.fetchedAt) p.fetchedAt = new Date(p.fetchedAt)
+  }
+  return parsed
+}
+
+function saveProviderCache(providers: Record<ProviderID, ProviderState>) {
+  saveJSON(PROVIDER_CACHE_KEY, providers)
+}
+
 function mapProviderUsage(u: ProviderUsageResult): ProviderState {
   const pctToFraction = (pct: number | null) => pct != null ? pct / 100 : 0
   return {
@@ -141,12 +171,14 @@ function mapProviderUsage(u: ProviderUsageResult): ProviderState {
       group: l.group,
       pct: l.pct,
       resetText: l.reset_text,
+      resetSecs: l.reset_secs,
     })),
     sessionBar: u.session_pct != null ? {
       fraction: pctToFraction(u.session_pct),
       usedText: `${u.session_pct.toFixed(1)}%`,
       limitText: '100%',
       resetLabel: u.session_reset_secs != null ? `Resets ${formatClockTime(u.session_reset_secs)} (${formatCountdown(u.session_reset_secs)})` : '',
+      resetSecs: u.session_reset_secs,
       isActive: true,
     } : null,
     weeklyBar: u.weekly_pct != null ? {
@@ -154,13 +186,29 @@ function mapProviderUsage(u: ProviderUsageResult): ProviderState {
       usedText: `${u.weekly_pct.toFixed(1)}%`,
       limitText: '100%',
       resetLabel: u.weekly_reset_secs != null ? formatResetLabel(u.weekly_reset_secs) : '',
+      resetSecs: u.weekly_reset_secs,
       isActive: true,
     } : null,
   }
 }
 
+// 'auto' means "no override" — let the prefers-color-scheme CSS media query
+// decide. 'light'/'dark' pin it regardless of the OS setting. 'sunset'
+// resolves to light/dark based on the sun position for postalCode, then
+// applies that like a manual pin — re-called periodically since the
+// sunrise/sunset boundary moves as time passes (see initWindow).
+function applyTheme(theme: Theme, postalCode: string) {
+  if (theme === 'auto') {
+    document.documentElement.removeAttribute('data-theme')
+  } else if (theme === 'sunset') {
+    document.documentElement.setAttribute('data-theme', isDaytime(postalCode) ? 'light' : 'dark')
+  } else {
+    document.documentElement.setAttribute('data-theme', theme)
+  }
+}
+
 export const useStore = create<Store>((set, get) => ({
-  providers: {
+  providers: loadProviderCache() ?? {
     claude: defaultProvider(),
     codex: defaultProvider(),
     gemini: defaultProvider(),
@@ -176,6 +224,12 @@ export const useStore = create<Store>((set, get) => ({
   alwaysOnTop: localStorage.getItem('alwaysOnTop') !== 'false',
   compact: false,
   hoverMode: (localStorage.getItem('hoverMode') as HoverMode) || 'off',
+  theme: (() => {
+    const t = (localStorage.getItem('theme') as Theme) || 'auto'
+    applyTheme(t, localStorage.getItem('postalCode') || '10110')
+    return t
+  })(),
+  postalCode: localStorage.getItem('postalCode') || '10110',
   showSettings: false,
   visibleProviders: (() => {
     try {
@@ -185,8 +239,6 @@ export const useStore = create<Store>((set, get) => ({
       return ALL_PROVIDERS
     }
   })(),
-  sessionTokenLimit: Number(localStorage.getItem('sessionTokenLimit')) || 0,
-  weeklyTokenLimit: Number(localStorage.getItem('weeklyTokenLimit')) || 0,
   refreshInterval: Number(localStorage.getItem('refreshInterval')) || 60,
   // Off by default — user opts in by setting an emoji in Settings.
   petIcon: localStorage.getItem('petIcon') ?? '',
@@ -218,6 +270,7 @@ export const useStore = create<Store>((set, get) => ({
 
   signOutProvider: async (provider: ProviderID) => {
     await invoke('sign_out_provider', { provider })
+    clearProviderTracking(provider)
     set(state => ({
       providers: {
         ...state.providers,
@@ -227,100 +280,100 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   refreshAll: async () => {
+    // One cycle at a time. Overlapping cycles drive the same hidden worker
+    // window from two places (a Gemini cycle can outlast the refresh
+    // interval) and can land results out of order, which looks like a reset.
+    // A request made mid-cycle (manual ↻, a fresh login) runs right after.
+    if (refreshInFlight) {
+      refreshQueued = true
+      return
+    }
+    refreshInFlight = true
     set({ isLoading: true })
 
-    // Claude: official claude.ai API only (requires login) — never a local estimate.
-    const claudeAuth = get().providers.claude.authState
-    if (claudeAuth === 'signed_in' || claudeAuth === 'expired') {
+    // Each provider's fetch is independent — run them concurrently so total
+    // wait is the slowest single provider, not the sum of all of them (each
+    // one spins up a real hidden webview against the real site, tens of
+    // seconds is normal per provider, and that used to stack up serially).
+    const fetchProvider = async (id: 'claude' | 'codex' | 'gemini') => {
+      const auth = get().providers[id].authState
+      if (auth !== 'signed_in' && auth !== 'expired') return
       try {
-        const result = await invoke<ProviderUsageResult | null>('get_claude_usage')
-        if (result) {
-          set(state => ({ providers: { ...state.providers, claude: mapProviderUsage(result) } }))
-          checkProviderResets('claude', result)
-        }
+        const result = await invoke<ProviderUsageResult | null>(`get_${id}_usage`)
+        // Signed out while this was in flight — drop the stale result rather
+        // than re-creating the tracking baseline sign-out just cleared.
+        if (!result || get().providers[id].authState === 'signed_out') return
+        set(state => ({ providers: { ...state.providers, [id]: mapProviderUsage(result) } }))
+        checkProviderResets(id, result)
       } catch (e) {
-        console.error('Claude usage error:', e)
+        console.error(`${id} usage error:`, e)
       }
     }
 
-    // Fetch Codex usage if signed in
-    const codexAuth = get().providers.codex.authState
-    if (codexAuth === 'signed_in' || codexAuth === 'expired') {
+    const fetchAntigravity = async () => {
       try {
-        const result = await invoke<ProviderUsageResult | null>('get_codex_usage')
-        if (result) {
-          const mapped = mapProviderUsage(result)
-          set(state => ({ providers: { ...state.providers, codex: mapped } }))
-          checkProviderResets('codex', result)
+        const antiUsage = await invoke<AntigravityUsage | null>('get_antigravity_usage')
+        if (antiUsage) {
+          set(state => ({
+            providers: {
+              ...state.providers,
+              antigravity: {
+                authState: 'signed_in',
+                sessionBar: null,
+                weeklyBar: null,
+                quotaLanes: antiUsage.lanes.map(l => ({
+                  id: l.id,
+                  label: l.label,
+                  group: l.group,
+                  pct: l.pct,
+                  resetText: l.reset_text,
+                  resetSecs: l.reset_secs,
+                })),
+                fetchedAt: new Date(antiUsage.fetched_at),
+                usingLocal: true,
+              }
+            }
+          }))
+          checkAntigravityResets(antiUsage)
+        } else {
+          set(state => ({
+            providers: {
+              ...state.providers,
+              antigravity: {
+                ...state.providers.antigravity,
+                authState: 'signed_out',
+              }
+            }
+          }))
         }
       } catch (e) {
-        console.error('Codex usage error:', e)
+        console.error('Antigravity usage error:', e)
       }
     }
 
-    // Fetch Gemini usage if signed in
-    const geminiAuth = get().providers.gemini.authState
-    if (geminiAuth === 'signed_in' || geminiAuth === 'expired') {
-      try {
-        const result = await invoke<ProviderUsageResult | null>('get_gemini_usage')
-        if (result) {
-          const mapped = mapProviderUsage(result)
-          set(state => ({ providers: { ...state.providers, gemini: mapped } }))
-          checkProviderResets('gemini', result)
-        }
-      } catch (e) {
-        console.error('Gemini usage error:', e)
-      }
-    }
+    await Promise.allSettled([fetchProvider('claude'), fetchProvider('codex'), fetchProvider('gemini'), fetchAntigravity()])
 
+    set({ isLoading: false })
+    saveProviderCache(get().providers)
+    saveTracking()
+
+    void sendEsp32Snapshot(get().providers)
+
+    // Update tray title
+    const state = get()
+    const provider = state.providers[state.menubarSource]
+    const fraction = provider?.sessionBar?.fraction ?? 0
+    const pct = Math.round(fraction * 100)
     try {
-      const antiUsage = await invoke<AntigravityUsage | null>('get_antigravity_usage')
-      if (antiUsage) {
-        set(state => ({
-          providers: {
-            ...state.providers,
-            antigravity: {
-              authState: 'signed_in',
-              sessionBar: null,
-              weeklyBar: null,
-              quotaLanes: antiUsage.lanes.map(l => ({
-                id: l.id,
-                label: l.label,
-                group: l.group,
-                pct: l.pct,
-                resetText: l.reset_text,
-              })),
-              fetchedAt: new Date(antiUsage.fetched_at),
-              usingLocal: true,
-            }
-          }
-        }))
-      } else {
-        set(state => ({
-          providers: {
-            ...state.providers,
-            antigravity: {
-              ...state.providers.antigravity,
-              authState: 'signed_out',
-            }
-          }
-        }))
-      }
+      await invoke('update_tray_title', { title: `AI Usage — ${pct}%` })
     } catch (e) {
-      console.error('Antigravity usage error:', e)
-    } finally {
-      set({ isLoading: false })
+      // ignore
+    }
 
-      // Update tray title
-      const state = get()
-      const provider = state.providers[state.menubarSource]
-      const fraction = provider.sessionBar?.fraction ?? 0
-      const pct = Math.round(fraction * 100)
-      try {
-        await invoke('update_tray_title', { title: `AI Usage — ${pct}%` })
-      } catch (e) {
-        // ignore
-      }
+    refreshInFlight = false
+    if (refreshQueued) {
+      refreshQueued = false
+      get().refreshAll()
     }
   },
 
@@ -342,14 +395,6 @@ export const useStore = create<Store>((set, get) => ({
       set({ visibleProviders: next })
       localStorage.setItem('visibleProviders', JSON.stringify(next))
     }
-  },
-  setSessionTokenLimit: (v) => {
-    set({ sessionTokenLimit: v })
-    localStorage.setItem('sessionTokenLimit', String(v))
-  },
-  setWeeklyTokenLimit: (v) => {
-    set({ weeklyTokenLimit: v })
-    localStorage.setItem('weeklyTokenLimit', String(v))
   },
   setRefreshInterval: (v) => {
     const valid = Math.max(30, v)
@@ -405,6 +450,18 @@ export const useStore = create<Store>((set, get) => ({
   setHoverMode: v => {
     set({ hoverMode: v })
     localStorage.setItem('hoverMode', v)
+  },
+
+  setTheme: v => {
+    set({ theme: v })
+    localStorage.setItem('theme', v)
+    applyTheme(v, get().postalCode)
+  },
+
+  setPostalCode: v => {
+    set({ postalCode: v })
+    localStorage.setItem('postalCode', v)
+    if (get().theme === 'sunset') applyTheme('sunset', v)
   },
 
   setAlwaysOnTop: async v => {
@@ -482,6 +539,8 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   initWindow: async () => {
+    if (windowInitialized) return
+    windowInitialized = true
     // Load Codex/Gemini auth states from disk before showing UI
     await useStore.getState().loadProviderAuthStates()
 
@@ -650,9 +709,39 @@ export const useStore = create<Store>((set, get) => ({
       await win.listen('tauri://focus', reassertTopmost)
       setInterval(reassertTopmost, 2000)
 
+      // Sunset theme mode: the light/dark boundary moves as time passes, so
+      // re-resolve it periodically rather than only once at launch/setting-change.
+      setInterval(() => {
+        if (get().theme === 'sunset') applyTheme('sunset', get().postalCode)
+      }, 60_000)
+
+      // Reverse direction: a /usage message from the configured Telegram
+      // chat replies with current usage for every connected provider.
+      // Reports the in-memory state as-is (already kept fresh by the
+      // regular refresh loop) rather than triggering a fresh fetch.
+      setInterval(async () => {
+        try {
+          const triggered = await invoke<boolean>('poll_telegram_usage_command')
+          if (triggered) sendUsageSummary(get().providers)
+        } catch (e) {
+          console.error('Telegram poll failed:', e)
+        }
+      }, 20_000)
+
+      // ESP32 display: fill the screen as soon as it connects, then keep its
+      // clock and countdowns right between (possibly much slower) refreshes.
+      await listen<string | null>('esp32-connection', (event) => {
+        if (event.payload) void sendEsp32Snapshot(get().providers)
+      })
+      setInterval(() => void sendEsp32Snapshot(get().providers), 60_000)
+
       // Refresh auth state when a provider login window closes
       await listen<string>('auth-state-changed', (event) => {
         const provider = event.payload as ProviderID
+        // A login (including Re-sign in from "expired", which never goes
+        // through signOutProvider) may be a different account — start its
+        // tracking fresh rather than comparing against the old baseline.
+        clearProviderTracking(provider)
         set(state => ({
           providers: {
             ...state.providers,

@@ -1,6 +1,7 @@
 mod antigravity_parser;
 mod claude_provider;
 mod codex_provider;
+mod esp32_serial;
 mod gemini_provider;
 mod models;
 mod provider_worker;
@@ -16,6 +17,7 @@ pub struct AppState {
     pub claude: Arc<ProviderWorker>,
     pub codex: Arc<ProviderWorker>,
     pub gemini: Arc<ProviderWorker>,
+    pub esp32: esp32_serial::SerialBridge,
 }
 
 // ── Existing commands ─────────────────────────────────────────────────────────
@@ -32,22 +34,32 @@ fn update_tray_title(app: AppHandle, title: String) {
     }
 }
 
-#[tauri::command]
-fn save_window_position(app: AppHandle, x: i32, y: i32) {
-    if let Ok(data_dir) = app.path().app_data_dir() {
-        let _ = std::fs::create_dir_all(&data_dir);
-        let _ = std::fs::write(
-            data_dir.join("window_position.json"),
-            format!(r#"{{"x":{},"y":{}}}"#, x, y),
-        );
-    }
+// ── ESP32 display ─────────────────────────────────────────────────────────────
+// `async` keeps blocking serial I/O off the UI thread.
+
+#[tauri::command(async)]
+fn list_esp32_ports() -> Result<Vec<String>, String> {
+    esp32_serial::list_ports()
 }
 
-#[tauri::command]
-fn get_saved_position(app: AppHandle) -> Option<serde_json::Value> {
-    let data_dir = app.path().app_data_dir().ok()?;
-    let content = std::fs::read_to_string(data_dir.join("window_position.json")).ok()?;
-    serde_json::from_str(&content).ok()
+#[tauri::command(async)]
+fn connect_esp32_port(app: AppHandle, state: State<'_, AppState>, port: String) -> Result<(), String> {
+    state.esp32.connect(&app, &port)
+}
+
+#[tauri::command(async)]
+fn get_esp32_connected_port(state: State<'_, AppState>) -> Option<String> {
+    state.esp32.connected_port()
+}
+
+#[tauri::command(async)]
+fn disconnect_esp32_port(app: AppHandle, state: State<'_, AppState>) {
+    state.esp32.disconnect(&app)
+}
+
+#[tauri::command(async)]
+fn send_esp32_usage(app: AppHandle, state: State<'_, AppState>, payload: String) -> Result<bool, String> {
+    state.esp32.send(&app, &payload)
 }
 
 // ── Auth state ────────────────────────────────────────────────────────────────
@@ -328,8 +340,17 @@ async fn get_gemini_usage(
 
     // Match macOS: try the in-app view first, then fall back to dedicated
     // usage URLs. The SPA may surface the meters on any of these.
+    //
+    // The worker window is long-lived and reused across refreshes (see
+    // ensure_window) — Gemini's page doesn't reliably re-render its own
+    // usage numbers in the background, so re-scraping it without reloading
+    // first just re-reads whatever text was there when it last loaded, even
+    // if real usage has moved on since (this is why numbers used to go
+    // stale until a manual sign-out/sign-in forced a fresh window). Force a
+    // real navigation before every scrape except right after a brand-new
+    // window's initial load, which already just navigated there.
     for (i, url) in gemini_provider::USAGE_URLS.iter().enumerate() {
-        if i > 0 {
+        if i > 0 || !is_new {
             let _ = window.eval(&format!("window.location = '{url}';"));
             tokio::time::sleep(tokio::time::Duration::from_secs(4)).await;
         }
@@ -374,8 +395,13 @@ fn show_first_launch_tip(app: AppHandle) {
 // ── Telegram notifications ────────────────────────────────────────────────────
 
 #[tauri::command]
-async fn send_telegram_message(app: AppHandle, text: String) -> Result<(), String> {
+async fn send_telegram_message(app: AppHandle, text: String) -> Result<bool, String> {
     telegram::post_message(&app, &text).await
+}
+
+#[tauri::command]
+async fn poll_telegram_usage_command(app: AppHandle) -> Result<bool, String> {
+    telegram::poll_usage_command(&app).await
 }
 
 // ── App setup ─────────────────────────────────────────────────────────────────
@@ -405,6 +431,7 @@ pub fn run() {
             claude: ProviderWorker::new(),
             codex: ProviderWorker::new(),
             gemini: ProviderWorker::new(),
+            esp32: esp32_serial::SerialBridge::new(),
         })
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_fs::init())
@@ -432,20 +459,7 @@ pub fn run() {
         .setup(move |app| {
             tray::setup(app)?;
             telegram::ensure_config_template(app.handle());
-
-            if let Some(win) = app.get_webview_window("main") {
-                if let Ok(data_dir) = app.path().app_data_dir() {
-                    if let Ok(content) =
-                        std::fs::read_to_string(data_dir.join("window_position.json"))
-                    {
-                        if let Ok(pos) = serde_json::from_str::<serde_json::Value>(&content) {
-                            let x = pos["x"].as_i64().unwrap_or(100) as i32;
-                            let y = pos["y"].as_i64().unwrap_or(100) as i32;
-                            let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
-                        }
-                    }
-                }
-            }
+            esp32_serial::start_auto_connect(app.handle().clone());
 
             app.handle()
                 .global_shortcut()
@@ -456,9 +470,12 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_antigravity_usage,
+            list_esp32_ports,
+            connect_esp32_port,
+            get_esp32_connected_port,
+            disconnect_esp32_port,
+            send_esp32_usage,
             update_tray_title,
-            save_window_position,
-            get_saved_position,
             get_provider_auth_state,
             open_login_window,
             sign_out_provider,
@@ -467,6 +484,7 @@ pub fn run() {
             get_gemini_usage,
             show_first_launch_tip,
             send_telegram_message,
+            poll_telegram_usage_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1,6 +1,6 @@
 [package]
 name = "ai-usage-counter"
-version = "1.4.0"
+version = "1.4.3"
 description = "AI Usage Counter — Windows overlay"
 authors = []
 edition = "2021"
@@ -29,3 +29,4 @@ regex = "1.10"
 tokio = { version = "1", features = ["time"] }
 url = "2"
 anyhow = "1"
+serialport = "4"

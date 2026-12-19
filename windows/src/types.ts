@@ -10,6 +10,11 @@ export type ExpandSetting = ExpandDir | 'auto'
 // 'off' — manual only; 'pill' — collapses to a floating pill, expands on hover;
 // 'tray' — hidden entirely, flies out from the system tray icon on hover.
 export type HoverMode = 'off' | 'pill' | 'tray'
+
+// 'auto' follows the OS light/dark setting (prefers-color-scheme); 'light'/
+// 'dark' override it; 'sunset' switches by local sunrise/sunset (from a Thai
+// postal code) regardless of the OS setting.
+export type Theme = 'auto' | 'light' | 'dark' | 'sunset'
 export const EXPAND_DIR_ARROW: Record<ExpandDir, string> = {
   down: '↓', up: '↑', left: '←', right: '→',
 }
@@ -24,6 +29,7 @@ export interface QuotaLane {
   group: string | null
   pct: number
   resetText: string | null
+  resetSecs: number | null
 }
 
 export interface UsageBarVM {
@@ -31,6 +37,7 @@ export interface UsageBarVM {
   usedText: string
   limitText: string
   resetLabel: string
+  resetSecs: number | null
   isActive: boolean
 }
 
@@ -92,4 +99,5 @@ export interface AntigravityLane {
   group: string | null
   pct: number
   reset_text: string | null
+  reset_secs: number | null
 }
