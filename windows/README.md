@@ -33,21 +33,26 @@ Floating overlay แสดง usage ของ Claude / Antigravity ที่ล�
 
 ### วิธีที่ 2 — Build เอง (Windows)
 
-รันคำเดียวได้ installer เลย:
+ครั้งแรกในเครื่องใหม่ ติดตั้งเครื่องมือก่อน (Rust · Node.js · WebView2 · MSVC Build Tools):
 
 ```powershell
-# clone repo ก่อน จากนั้น:
-cd windows
-powershell -ExecutionPolicy Bypass -File release.ps1
+powershell -ExecutionPolicy Bypass -File windows\install.ps1
 ```
 
-Script จะ:
-- ตรวจและติดตั้ง Rust · Node.js · WebView2 · MSVC Build Tools อัตโนมัติ
-- รัน `npm run tauri build`
-- แสดงที่อยู่ไฟล์ `.msi` / `.exe` ที่ build ได้
-- ถามว่าจะเปิด folder หรือไม่
+จากนั้น build จาก root ของ repo:
 
-> Build ครั้งแรกอาจใช้เวลา 10–20 นาที (Rust compile) — ครั้งถัดไปเร็วขึ้นมากเพราะมี cache
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
+```
+
+- ได้ไฟล์เดียวคือ `build/AI Usage Counter.msi` เขียนทับไฟล์เดิมทุกครั้ง
+- คัดลอกไปที่โฟลเดอร์ `AI Usage Counter build` บน Desktop และ `Z:\Program` ให้ด้วย ถ้ามีโฟลเดอร์นั้นอยู่
+- ติดตั้งทับตัวเดิมได้เลย การ login และการตั้งค่ายังอยู่
+- เลขเวอร์ชันแก้ที่ `windows/package.json` ที่เดียว
+
+> ใช้ `.msi` อย่างเดียว อย่าลง `.exe` ทับ เพราะ Windows จะลงทะเบียนแอพซ้ำเป็น 2 รายการ
+
+> Build ครั้งแรกใช้เวลาราว 10–20 นาที (Rust compile) ครั้งถัดไปเร็วขึ้นเพราะมี cache
 
 ---
 
@@ -87,6 +92,7 @@ npm run tauri icon ../icon.png
 | `chrono` | parse timestamp จาก JSONL |
 | `dirs` | หา home directory |
 | `regex` | parse process command line |
+| `serialport` | ต่อจอ ESP32 ผ่าน USB serial |
 | `serde / serde_json` | JSON parsing |
 
 ---
@@ -135,10 +141,15 @@ npm run tauri icon ../icon.png
 | **Always on Top** | เปิด = ลอยเหนือทุก window ตลอด (default: เปิด) |
 | **Opacity** | ปรับความโปร่งแสง 30%–100% (default: 95%) |
 | **Refresh Interval** | ระยะเวลา auto-refresh (default: 60 วินาที) |
+| **ESP32 Display** | สถานะการต่อจอ USB (ต่อให้เองอัตโนมัติ) |
+| **Telegram Notifications** | ปุ่มทดสอบส่งข้อความ |
 
 ### Refresh ข้อมูล
 - กด **↻** เพื่อ refresh ทันที
 - แอป refresh อัตโนมัติตามที่ตั้งไว้ใน Settings
+
+### จอ ESP32 (ไม่บังคับ)
+เสียบจอเข้าช่อง USB แล้วแอปต่อให้เอง ไม่ต้องเลือก COM port — วิธีใช้และวิธีแฟลชอยู่ที่ [esp32/README.md](../esp32/README.md)
 
 ### Claude
 กด **Sign in** → login `claude.ai` → ดึง usage จริงจาก API `/api/organizations/{id}/usage`
@@ -175,6 +186,7 @@ npm run tauri icon ../icon.png
 | **Claude / Codex / Gemini** | login → ดึง usage จริงจาก API/หน้าเว็บของแต่ละเจ้า |
 | **Antigravity** | ค้นหา process อัตโนมัติ ดึง quota แบบ local (ไม่ต้อง login) |
 | **Drag-anywhere** | ลากย้าย overlay จากตรงไหนก็ได้ |
+| **จอ ESP32** | แสดง usage และเวลานับถอยหลังถึงรีเซ็ตบนจอ USB |
 | **Auto-dim** | จางเมื่อไม่ใช้ · ชัดเมื่อ hover |
 
 ---
@@ -193,6 +205,8 @@ windows/
 │   │   ├── Settings.tsx         settings panel
 │   │   └── CompactView.tsx      compact mode view
 │   ├── store.ts                 Zustand state + Tauri invoke calls
+│   ├── resetNotify.ts           แจ้งเตือนรีเซ็ต / 80% ทาง Telegram
+│   ├── esp32Protocol.ts         ข้อมูลที่ส่งไปจอ ESP32
 │   ├── types.ts                 TypeScript types
 │   └── utils.ts                 format helpers
 └── src-tauri/                   Rust backend
@@ -204,6 +218,8 @@ windows/
     │   ├── codex_provider.rs    ChatGPT wham/usage
     │   ├── gemini_provider.rs   Gemini Usage Limits scraper
     │   ├── antigravity_parser.rs ค้นหา process + ดึง quota
+    │   ├── esp32_serial.rs      ต่อจอ ESP32 ผ่าน USB อัตโนมัติ
+    │   ├── telegram.rs          ส่งข้อความ + รับคำสั่ง /usage
     │   ├── models.rs            data structs
     │   └── tray.rs              system tray + compact toggle
     └── tauri.conf.json          window config (frameless, transparent, alwaysOnTop)
