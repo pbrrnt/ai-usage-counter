@@ -42,6 +42,7 @@ static SPIClass alternateTouchSpi(VSPI);
 static bool nightMode = false;
 static bool useCapacitiveTouch = false;
 static bool useResistiveTouch = false;
+static bool needsCalibration = false;
 static bool hostConnected = false;
 static uint32_t lastHostPayloadMs = 0;
 
@@ -144,7 +145,7 @@ static void applyTheme() {
   lv_obj_set_style_bg_color(themeButton, nightMode ? lv_color_hex(0x141922) : lv_color_hex(0x263241), 0);
   lv_obj_set_style_border_color(themeButton, border, 0);
   lv_obj_set_style_text_color(themeButtonLabel, primary, 0);
-  lv_label_set_text(themeButtonLabel, nightMode ? "DAY" : "NIGHT");
+  lv_label_set_text(themeButtonLabel, needsCalibration ? "SET TOUCH" : nightMode ? "DAY" : "NIGHT");
   ledcWrite(BACKLIGHT_PWM_CHANNEL, nightMode ? NIGHT_BRIGHTNESS : DAY_BRIGHTNESS);
 }
 
@@ -216,7 +217,8 @@ static void buildTouchCalibration(const uint16_t raw[4][2], uint16_t cal[5]) {
 static bool calibrateResistiveTouch(uint16_t calibration[5]) {
   uint16_t raw[4][2]{};
   constexpr uint16_t MIN_PRESSURE = 60;
-  constexpr uint32_t POINT_TIMEOUT_MS = 90000;
+  constexpr uint32_t POINT_TIMEOUT_MS = 30000;
+  while (tft.getTouchRawZ() >= MIN_PRESSURE) delay(20);  // Let go of the touch that started this.
   for (uint8_t point = 0; point < 4; ++point) {
     drawCalibrationMark(point);
     const uint32_t start = millis();
@@ -261,6 +263,23 @@ static bool calibrateResistiveTouch(uint16_t calibration[5]) {
   }
   buildTouchCalibration(raw, calibration);
   return true;
+}
+
+// Runs from loop() on the first touch, so an uncalibrated board still shows usage.
+static void calibrateOnTouch() {
+  constexpr uint16_t START_PRESSURE = 300;
+  if (!needsCalibration || tft.getTouchRawZ() < START_PRESSURE) return;
+  uint16_t calibration[5]{};
+  tft.fillScreen(TFT_BLACK);
+  if (calibrateResistiveTouch(calibration)) {
+    preferences.putBytes("touch-cal", calibration, sizeof(calibration));
+    tft.setTouch(calibration);
+    useResistiveTouch = true;
+    needsCalibration = false;
+    Serial.println("Touch: XPT2046 calibration saved");
+  }
+  applyTheme();
+  lv_obj_invalidate(lv_scr_act());
 }
 
 static uint16_t readXptTemperature(SPIClass &spi) {
@@ -497,7 +516,6 @@ void setup() {
     } else if (!xptOnDisplaySpi) {
       Serial.println("Touch: XPT2046 did not answer on either known SPI pin map; skipping calibration");
     } else {
-      Serial.println("Touch: XPT2046 answered; calibration is required");
       uint16_t calibration[5]{};
       const size_t storedLength = preferences.getBytesLength("touch-cal");
       if (storedLength == sizeof(calibration) &&
@@ -506,16 +524,8 @@ void setup() {
         useResistiveTouch = true;
         Serial.println("Touch: loaded saved XPT2046 calibration");
       } else {
-        tft.fillScreen(TFT_BLACK);
-        if (calibrateResistiveTouch(calibration)) {
-          preferences.putBytes("touch-cal", calibration, sizeof(calibration));
-          tft.setTouch(calibration);
-          useResistiveTouch = true;
-          Serial.printf("Touch: XPT2046 calibration saved (%u,%u,%u,%u,%u)\n",
-                        calibration[0], calibration[1], calibration[2], calibration[3], calibration[4]);
-        } else {
-          Serial.println("Touch: no XPT2046 input detected; calibration can be retried after reboot");
-        }
+        needsCalibration = true;
+        Serial.println("Touch: not calibrated; touch the screen to start");
       }
     }
   }
@@ -559,6 +569,7 @@ void setup() {
 
 void loop() {
   processSerial();
+  calibrateOnTouch();
   const uint32_t now = millis();
   if (lastHostPayloadMs != 0 && now - lastHostPayloadMs > HOST_STALE_TIMEOUT_MS)
     setHostConnected(false);

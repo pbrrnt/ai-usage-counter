@@ -24,8 +24,8 @@ Quit the app (or press Disconnect), then from `firmware/`:
 python -m platformio run --target upload --upload-port COM3
 ```
 
-On the first boot the screen asks for four touches to calibrate. The result is stored and
-survives later flashes.
+Until the touch panel is calibrated the button reads SET TOUCH: touch the screen anywhere,
+then the four red marks. The result is stored and survives later flashes.
 
 ## Board notes
 
