@@ -15,14 +15,19 @@ static size_t serialLength = 0;
 static bool discardingLongLine = false;
 static uint32_t lastLvTick = 0;
 
+struct Meter {
+  lv_obj_t *bar;
+  lv_obj_t *text;
+  lv_obj_t *countdown;
+  int32_t resetSecs;  // As of the last snapshot; negative when unknown.
+};
+
 struct ProviderWidgets {
   lv_obj_t *card;
   lv_obj_t *name;
   lv_obj_t *status;
-  lv_obj_t *meterA;
-  lv_obj_t *meterAText;
-  lv_obj_t *meterB;
-  lv_obj_t *meterBText;
+  Meter meterA;
+  Meter meterB;
 };
 
 static ProviderWidgets rows[4];
@@ -71,6 +76,21 @@ static lv_obj_t *makeLabel(lv_obj_t *parent, const char *text, lv_coord_t x, lv_
   return label;
 }
 
+static void createMeter(Meter &meter, lv_obj_t *card, const char *text, lv_coord_t y) {
+  const lv_coord_t width = DISPLAY_WIDTH - 26;
+  meter.text = makeLabel(card, text, 7, y, &lv_font_montserrat_12, lv_color_hex(0xFFFFFF));
+  meter.countdown = makeLabel(card, "", 0, 0, &lv_font_montserrat_12, lv_color_hex(0xD0D5DD));
+  lv_obj_align(meter.countdown, LV_ALIGN_TOP_RIGHT, -7, y);
+  meter.bar = lv_bar_create(card);
+  lv_obj_set_pos(meter.bar, 7, y + 17);
+  lv_obj_set_size(meter.bar, width, 6);
+  lv_bar_set_range(meter.bar, 0, 100);
+  lv_bar_set_value(meter.bar, 0, LV_ANIM_OFF);
+  lv_obj_set_style_radius(meter.bar, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+  lv_obj_set_style_radius(meter.bar, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
+  meter.resetSecs = -1;
+}
+
 static void createRow(uint8_t index) {
   const lv_coord_t y = 34 + index * 71;
   const lv_coord_t cardWidth = DISPLAY_WIDTH - 12;
@@ -87,26 +107,9 @@ static void createRow(uint8_t index) {
   rows[index].card = card;
   rows[index].name = makeLabel(card, providerNames[index], 7, 2, &lv_font_montserrat_14, lv_color_hex(0xFFFFFF));
   rows[index].status = makeLabel(card, "Waiting", 155, 5, &lv_font_montserrat_10, lv_color_hex(0xD0D5DD));
-  rows[index].meterAText = makeLabel(card, "Session --", 7, 20, &lv_font_montserrat_12, lv_color_hex(0xFFFFFF));
-  rows[index].meterA = lv_bar_create(card);
-  lv_obj_set_pos(rows[index].meterA, 7, 37);
-  lv_obj_set_size(rows[index].meterA, cardWidth - 14, 6);
-  lv_bar_set_range(rows[index].meterA, 0, 100);
-  lv_bar_set_value(rows[index].meterA, 0, LV_ANIM_OFF);
-  lv_obj_set_style_bg_color(rows[index].meterA, lv_color_hex(0x344054), LV_PART_MAIN);
-  lv_obj_set_style_bg_color(rows[index].meterA, lv_color_hex(0x53A6FF), LV_PART_INDICATOR);
-  lv_obj_set_style_radius(rows[index].meterA, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-  lv_obj_set_style_radius(rows[index].meterA, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
-  rows[index].meterBText = makeLabel(card, "Weekly --", 7, 44, &lv_font_montserrat_12, lv_color_hex(0xFFFFFF));
-  rows[index].meterB = lv_bar_create(card);
-  lv_obj_set_pos(rows[index].meterB, 7, 61);
-  lv_obj_set_size(rows[index].meterB, cardWidth - 14, 6);
-  lv_bar_set_range(rows[index].meterB, 0, 100);
-  lv_bar_set_value(rows[index].meterB, 0, LV_ANIM_OFF);
-  lv_obj_set_style_bg_color(rows[index].meterB, lv_color_hex(0x344054), LV_PART_MAIN);
-  lv_obj_set_style_bg_color(rows[index].meterB, lv_color_hex(0x32D583), LV_PART_INDICATOR);
-  lv_obj_set_style_radius(rows[index].meterB, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-  lv_obj_set_style_radius(rows[index].meterB, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
+  // Colors are set by applyTheme().
+  createMeter(rows[index].meterA, card, "Session --", 20);
+  createMeter(rows[index].meterB, card, "Weekly --", 44);
 }
 
 static void applyTheme() {
@@ -129,12 +132,13 @@ static void applyTheme() {
     lv_obj_set_style_border_color(rows[i].card, border, 0);
     lv_obj_set_style_text_color(rows[i].name, primary, 0);
     lv_obj_set_style_text_color(rows[i].status, secondary, 0);
-    lv_obj_set_style_text_color(rows[i].meterAText, primary, 0);
-    lv_obj_set_style_text_color(rows[i].meterBText, primary, 0);
-    lv_obj_set_style_bg_color(rows[i].meterA, barBg, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(rows[i].meterA, sessionBar, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(rows[i].meterB, barBg, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(rows[i].meterB, weeklyBar, LV_PART_INDICATOR);
+    for (Meter *meter : {&rows[i].meterA, &rows[i].meterB}) {
+      lv_obj_set_style_text_color(meter->text, primary, 0);
+      lv_obj_set_style_text_color(meter->countdown, secondary, 0);
+      lv_obj_set_style_bg_color(meter->bar, barBg, LV_PART_MAIN);
+    }
+    lv_obj_set_style_bg_color(rows[i].meterA.bar, sessionBar, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(rows[i].meterB.bar, weeklyBar, LV_PART_INDICATOR);
   }
 
   lv_obj_set_style_bg_color(themeButton, nightMode ? lv_color_hex(0x141922) : lv_color_hex(0x263241), 0);
@@ -322,51 +326,60 @@ static void readTouch(lv_indev_drv_t *driver, lv_indev_data_t *data) {
   data->continue_reading = false;
 }
 
-static void setMeter(ProviderWidgets &row, lv_obj_t *bar, lv_obj_t *label,
-                     const char *prefix, JsonVariantConst value) {
-  // JSON.stringify emits whole-number percentages (for example 72) as an
-  // integer. ArduinoJson's is<double>() only matches floating-point JSON, so
-  // accept both numeric representations here.
-  if (value.isNull() || (!value.is<int>() && !value.is<double>())) {
-    lv_label_set_text_fmt(label, "%s --", prefix);
-    lv_bar_set_value(bar, 0, LV_ANIM_OFF);
+// JSON numbers arrive as integers or decimals; is<float>() accepts both.
+static void setMeter(Meter &meter, const char *label, JsonVariantConst pct, JsonVariantConst resetSecs) {
+  if (!pct.is<float>()) {
+    lv_label_set_text_fmt(meter.text, "%s --", label);
+    lv_bar_set_value(meter.bar, 0, LV_ANIM_OFF);
+    meter.resetSecs = -1;
     return;
   }
-  const float pct = constrain(value.as<float>(), 0.0f, 100.0f);
-  const int percent = static_cast<int>(pct + 0.5f);
-  // LVGL's built-in formatter has float support disabled by default; passing
-  // a float to %.0f produces broken percentage text on the display.
-  lv_label_set_text_fmt(label, "%s %d%%", prefix, percent);
-  lv_bar_set_value(bar, percent, LV_ANIM_OFF);
-  (void)row;
+  // LVGL's formatter has float support disabled, so print a rounded integer.
+  const int percent = static_cast<int>(constrain(pct.as<float>(), 0.0f, 100.0f) + 0.5f);
+  lv_label_set_text_fmt(meter.text, "%.18s %d%%", label, percent);
+  lv_bar_set_value(meter.bar, percent, LV_ANIM_OFF);
+  meter.resetSecs = resetSecs.is<int32_t>() ? resetSecs.as<int32_t>() : -1;
 }
 
-static void renderProvider(uint8_t index, JsonObjectConst provider) {
+static void updateCountdown(Meter &meter, uint32_t elapsedSecs) {
+  char text[16] = "";
+  if (meter.resetSecs >= 0) {
+    const int32_t left = max<int32_t>(0, meter.resetSecs - static_cast<int32_t>(elapsedSecs));
+    const int days = left / 86400;
+    const int hours = left % 86400 / 3600;
+    const int minutes = left % 3600 / 60;
+    if (days > 0) snprintf(text, sizeof(text), "%dd %dh", days, hours);
+    else if (hours > 0) snprintf(text, sizeof(text), "%dh %02dm", hours, minutes);
+    else if (minutes > 0) snprintf(text, sizeof(text), "%dm", minutes);
+    else if (left > 0) snprintf(text, sizeof(text), "<1m");
+    else snprintf(text, sizeof(text), "reset");
+  }
+  // Setting a label always redraws it, so skip the unchanged ones.
+  if (strcmp(lv_label_get_text(meter.countdown), text) != 0) lv_label_set_text(meter.countdown, text);
+}
+
+// The board has no clock: count down from when the last snapshot arrived.
+static void updateCountdowns() {
+  const uint32_t elapsedSecs = (millis() - lastHostPayloadMs) / 1000;
+  for (ProviderWidgets &row : rows) {
+    updateCountdown(row.meterA, elapsedSecs);
+    updateCountdown(row.meterB, elapsedSecs);
+  }
+}
+
+static void renderProvider(ProviderWidgets &row, JsonObjectConst provider) {
   if (provider.isNull()) return;
   const char *auth = provider["auth_state"] | "signed_out";
-  lv_label_set_text(rows[index].status, strcmp(auth, "signed_in") == 0 ? "Connected" : "Sign in");
-  setMeter(rows[index], rows[index].meterA, rows[index].meterAText, "Session", provider["session_pct"]);
-  setMeter(rows[index], rows[index].meterB, rows[index].meterBText, "Week", provider["weekly_pct"]);
+  lv_label_set_text(row.status, strcmp(auth, "signed_in") == 0 ? "Connected" : "Sign in");
 
-  if (provider["session_pct"].isNull() && provider["weekly_pct"].isNull()) {
-    JsonArrayConst lanes = provider["lanes"].as<JsonArrayConst>();
-    if (!lanes.isNull() && lanes.size() > 0) {
-      JsonObjectConst first = lanes[0];
-      const char *label = first["label"] | "Quota";
-      const float pct = constrain(first["pct"] | 0.0f, 0.0f, 100.0f);
-      const int percent = static_cast<int>(pct + 0.5f);
-      lv_label_set_text_fmt(rows[index].meterAText, "%.18s %d%%", label, percent);
-      lv_bar_set_value(rows[index].meterA, percent, LV_ANIM_OFF);
-    }
-    if (!lanes.isNull() && lanes.size() > 1) {
-      JsonObjectConst second = lanes[1];
-      const char *label = second["label"] | "Quota";
-      const float pct = constrain(second["pct"] | 0.0f, 0.0f, 100.0f);
-      const int percent = static_cast<int>(pct + 0.5f);
-      lv_label_set_text_fmt(rows[index].meterBText, "%.12s %d%%", label, percent);
-      lv_bar_set_value(rows[index].meterB, percent, LV_ANIM_OFF);
-    }
+  JsonArrayConst lanes = provider["lanes"].as<JsonArrayConst>();
+  if (provider["session_pct"].isNull() && provider["weekly_pct"].isNull() && lanes.size() > 0) {
+    setMeter(row.meterA, lanes[0]["label"] | "Quota", lanes[0]["pct"], lanes[0]["reset_s"]);
+    setMeter(row.meterB, lanes[1]["label"] | "Quota", lanes[1]["pct"], lanes[1]["reset_s"]);
+    return;
   }
+  setMeter(row.meterA, "Session", provider["session_pct"], provider["session_reset_s"]);
+  setMeter(row.meterB, "Week", provider["weekly_pct"], provider["weekly_reset_s"]);
 }
 
 static void renderPayload(const JsonDocument &doc) {
@@ -385,8 +398,9 @@ static void renderPayload(const JsonDocument &doc) {
         break;
       }
     }
-    renderProvider(i, found);
+    renderProvider(rows[i], found);
   }
+  updateCountdowns();
   char localTime[6] = "--:--";
   if (formatLocalTime(doc["updated_at"] | "", localTime, sizeof(localTime)))
     lv_label_set_text(updatedLabel, localTime);
@@ -402,13 +416,15 @@ static void processSerial() {
         lv_label_set_text(updatedLabel, "ERR");
       } else if (serialLength > 0) {
         serialLine[serialLength] = '\0';
-        // Real host snapshots are under 1 KB. Keep parsing off the 8 KB loop
-        // task stack; allocating an 8 KB document here can overflow it.
-        StaticJsonDocument<2048> doc;
+        // Static: too large for the 8 KB loop task stack.
+        static StaticJsonDocument<4096> doc;
         DeserializationError error = deserializeJson(doc, serialLine);
         if (error) {
           Serial.printf("RX rejected: JSON %s\n", error.c_str());
           lv_label_set_text(updatedLabel, "ERR");
+        } else if (strcmp(doc["type"] | "", "hello") == 0) {
+          // The host sends this to find out which COM port is the display.
+          Serial.println("AI_USAGE_DISPLAY 1");
         } else {
           Serial.printf("RX accepted: %u bytes\n", static_cast<unsigned>(serialLength));
           renderPayload(doc);
@@ -417,9 +433,6 @@ static void processSerial() {
       serialLength = 0;
       discardingLongLine = false;
     } else if (c != '\r') {
-      if (serialLength == 0 && !discardingLongLine) {
-        lv_label_set_text(updatedLabel, "RX...");
-      }
       if (!discardingLongLine && serialLength < MAX_SERIAL_LINE) {
         serialLine[serialLength++] = c;
       } else if (!discardingLongLine) {
@@ -431,6 +444,8 @@ static void processSerial() {
 }
 
 void setup() {
+  // The default 256 bytes overflow when a snapshot arrives during a redraw.
+  Serial.setRxBufferSize(4096);
   Serial.begin(SERIAL_BAUD);
   delay(500);
   Serial.println("AI usage display ready; waiting for JSON line");
@@ -464,6 +479,10 @@ void setup() {
   }
   if (!useCapacitiveTouch) {
     Wire.end();
+    // The capacitive probe used GPIO 33 as I2C SDA; give it back to the
+    // resistive controller as chip select, or that one never answers.
+    pinMode(TOUCH_CS, OUTPUT);
+    digitalWrite(TOUCH_CS, HIGH);
     const bool xptOnDisplaySpi = probeXpt2046(tft.getSPIinstance(), "display-SPI");
     bool xptOnAlternateSpi = false;
     if (!xptOnDisplaySpi) {
@@ -543,6 +562,11 @@ void loop() {
   const uint32_t now = millis();
   if (lastHostPayloadMs != 0 && now - lastHostPayloadMs > HOST_STALE_TIMEOUT_MS)
     setHostConnected(false);
+  static uint32_t lastCountdownMs = 0;
+  if (now - lastCountdownMs >= 1000) {
+    lastCountdownMs = now;
+    updateCountdowns();
+  }
   lv_tick_inc(now - lastLvTick);
   lastLvTick = now;
   lv_timer_handler();

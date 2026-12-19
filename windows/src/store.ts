@@ -7,6 +7,7 @@ import { ALL_PROVIDERS } from './types'
 import { formatCountdown, formatResetLabel, formatClockTime, loadJSON, saveJSON } from './utils'
 import { checkProviderResets, checkAntigravityResets, clearProviderTracking, saveTracking, sendUsageSummary } from './resetNotify'
 import { isDaytime } from './sunTimes'
+import { sendEsp32Snapshot } from './esp32Protocol'
 
 const COMPACT_HEIGHT = 44
 
@@ -355,6 +356,8 @@ export const useStore = create<Store>((set, get) => ({
     set({ isLoading: false })
     saveProviderCache(get().providers)
     saveTracking()
+
+    void sendEsp32Snapshot(get().providers)
 
     // Update tray title
     const state = get()
@@ -724,6 +727,13 @@ export const useStore = create<Store>((set, get) => ({
           console.error('Telegram poll failed:', e)
         }
       }, 20_000)
+
+      // ESP32 display: fill the screen as soon as it connects, then keep its
+      // clock and countdowns right between (possibly much slower) refreshes.
+      await listen<string | null>('esp32-connection', (event) => {
+        if (event.payload) void sendEsp32Snapshot(get().providers)
+      })
+      setInterval(() => void sendEsp32Snapshot(get().providers), 60_000)
 
       // Refresh auth state when a provider login window closes
       await listen<string>('auth-state-changed', (event) => {

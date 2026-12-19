@@ -1,6 +1,7 @@
 mod antigravity_parser;
 mod claude_provider;
 mod codex_provider;
+mod esp32_serial;
 mod gemini_provider;
 mod models;
 mod provider_worker;
@@ -16,6 +17,7 @@ pub struct AppState {
     pub claude: Arc<ProviderWorker>,
     pub codex: Arc<ProviderWorker>,
     pub gemini: Arc<ProviderWorker>,
+    pub esp32: esp32_serial::SerialBridge,
 }
 
 // ── Existing commands ─────────────────────────────────────────────────────────
@@ -30,6 +32,34 @@ fn update_tray_title(app: AppHandle, title: String) {
     if let Some(tray) = app.tray_by_id("main") {
         let _ = tray.set_tooltip(Some(&title));
     }
+}
+
+// ── ESP32 display ─────────────────────────────────────────────────────────────
+// `async` keeps blocking serial I/O off the UI thread.
+
+#[tauri::command(async)]
+fn list_esp32_ports() -> Result<Vec<String>, String> {
+    esp32_serial::list_ports()
+}
+
+#[tauri::command(async)]
+fn connect_esp32_port(app: AppHandle, state: State<'_, AppState>, port: String) -> Result<(), String> {
+    state.esp32.connect(&app, &port)
+}
+
+#[tauri::command(async)]
+fn get_esp32_connected_port(state: State<'_, AppState>) -> Option<String> {
+    state.esp32.connected_port()
+}
+
+#[tauri::command(async)]
+fn disconnect_esp32_port(app: AppHandle, state: State<'_, AppState>) {
+    state.esp32.disconnect(&app)
+}
+
+#[tauri::command(async)]
+fn send_esp32_usage(app: AppHandle, state: State<'_, AppState>, payload: String) -> Result<bool, String> {
+    state.esp32.send(&app, &payload)
 }
 
 // ── Auth state ────────────────────────────────────────────────────────────────
@@ -401,6 +431,7 @@ pub fn run() {
             claude: ProviderWorker::new(),
             codex: ProviderWorker::new(),
             gemini: ProviderWorker::new(),
+            esp32: esp32_serial::SerialBridge::new(),
         })
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_fs::init())
@@ -428,6 +459,7 @@ pub fn run() {
         .setup(move |app| {
             tray::setup(app)?;
             telegram::ensure_config_template(app.handle());
+            esp32_serial::start_auto_connect(app.handle().clone());
 
             app.handle()
                 .global_shortcut()
@@ -438,6 +470,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_antigravity_usage,
+            list_esp32_ports,
+            connect_esp32_port,
+            get_esp32_connected_port,
+            disconnect_esp32_port,
+            send_esp32_usage,
             update_tray_title,
             get_provider_auth_state,
             open_login_window,

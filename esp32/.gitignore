@@ -1,8 +1,2 @@
-host/node_modules/
-host/dist/
-host/src-tauri/target/
-host/src-tauri/gen/
 firmware/.pio/
 firmware/.vscode/
-firmware/.idea/
-installers/

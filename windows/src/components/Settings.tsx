@@ -1,5 +1,6 @@
 import { useState, useEffect, type ReactNode } from 'react'
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { useStore } from '../store'
 import { ALL_PROVIDERS, PROVIDER_LABELS, PROVIDER_ICONS } from '../types'
 import { splitEmojis } from '../utils'
@@ -54,6 +55,60 @@ export function Settings() {
   const postalCode = useStore(s => s.postalCode)
   const setPostalCode = useStore(s => s.setPostalCode)
   const [telegramStatus, setTelegramStatus] = useState('Not sent yet')
+  const [esp32Ports, setEsp32Ports] = useState<string[]>([])
+  const [esp32Port, setEsp32Port] = useState('')
+  const [esp32Connected, setEsp32Connected] = useState<string | null>(null)
+  const [esp32Error, setEsp32Error] = useState('')
+  // Survives closing Settings but not an app restart, same as the backend's flag.
+  const [esp32Paused, setEsp32Paused] = useState(() => sessionStorage.getItem('esp32Paused') === '1')
+
+  const refreshEsp32Ports = async () => {
+    try {
+      const ports = await invoke<string[]>('list_esp32_ports')
+      setEsp32Ports(ports)
+      setEsp32Port(current => (ports.includes(current) ? current : ports[0] ?? ''))
+    } catch (e) {
+      setEsp32Error(`Could not list ports: ${e}`)
+    }
+  }
+
+  const toggleEsp32 = async () => {
+    setEsp32Error('')
+    try {
+      if (esp32Connected) {
+        await invoke('disconnect_esp32_port')
+        setEsp32Paused(true)
+        sessionStorage.setItem('esp32Paused', '1')
+      } else {
+        await invoke('connect_esp32_port', { port: esp32Port })
+        setEsp32Paused(false)
+        sessionStorage.removeItem('esp32Paused')
+      }
+    } catch (e) {
+      setEsp32Error(String(e))
+    }
+  }
+
+  // The app connects to the display by itself; follow its state from the backend.
+  useEffect(() => {
+    const onConnection = (port: string | null) => {
+      setEsp32Connected(port)
+      if (port) {
+        setEsp32Port(port)
+        setEsp32Error('')
+      }
+    }
+    const unlisten = listen<string | null>('esp32-connection', e => onConnection(e.payload))
+    void refreshEsp32Ports()
+      .then(() => invoke<string | null>('get_esp32_connected_port'))
+      .then(onConnection)
+    return () => { void unlisten.then(stop => stop()) }
+  }, [])
+
+  const esp32Status = esp32Error
+    || (esp32Connected ? `Connected to ${esp32Connected}`
+      : esp32Paused ? 'Disconnected — press Connect or restart the app to resume'
+        : 'Looking for the display…')
 
   const sendTestNotification = async () => {
     setTelegramStatus('Sending…')
@@ -250,6 +305,42 @@ export function Settings() {
                   </button>
                 )}
               </div>
+            </div>
+          </Section>
+
+          <div className="divider" />
+
+          {/* ESP32 serial display bridge */}
+          <Section id="esp32" title="ESP32 Display" defaultOpen={false}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div className="setting-sub" style={{ marginTop: 0 }}>
+                Connects to the USB display automatically. Pick a port only if it isn't found.
+              </div>
+              <div className="setting-row" style={{ gap: 8 }}>
+                <select
+                  value={esp32Port}
+                  disabled={esp32Connected !== null}
+                  onChange={e => setEsp32Port(e.target.value)}
+                  style={{ background: 'var(--surface-input)', color: 'var(--text)', border: 'none', borderRadius: 4, padding: '4px 6px', fontSize: 11, flex: 1 }}
+                >
+                  {esp32Ports.length === 0 && <option value="">No ports found</option>}
+                  {esp32Ports.map(port => <option key={port} value={port}>{port}</option>)}
+                </select>
+                <button
+                  onClick={() => void refreshEsp32Ports()}
+                  style={{ fontSize: 10, color: 'var(--text)', background: 'var(--surface-chip)', border: 'none', borderRadius: 5, padding: '5px 8px', cursor: 'pointer' }}
+                >
+                  Refresh
+                </button>
+                <button
+                  onClick={() => void toggleEsp32()}
+                  disabled={!esp32Connected && !esp32Port}
+                  style={{ fontSize: 10, fontWeight: 600, color: 'var(--text)', background: 'var(--surface-chip)', border: 'none', borderRadius: 5, padding: '5px 10px', cursor: 'pointer' }}
+                >
+                  {esp32Connected ? 'Disconnect' : 'Connect'}
+                </button>
+              </div>
+              <div className="setting-sub" style={{ margin: 0 }}>{esp32Status}</div>
             </div>
           </Section>
 
