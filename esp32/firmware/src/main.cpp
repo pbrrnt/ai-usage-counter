@@ -52,6 +52,7 @@ static constexpr uint8_t BACKLIGHT_PWM_BITS = 8;
 static constexpr uint8_t DAY_BRIGHTNESS = 255;
 static constexpr uint8_t NIGHT_BRIGHTNESS = 54;
 static constexpr uint32_t HOST_STALE_TIMEOUT_MS = 180000;
+static constexpr char TOUCH_CAL_KEY[] = "touch-cal2";
 static constexpr int8_t LOCAL_UTC_OFFSET_HOURS = 7; // Asia/Bangkok
 
 static const char *providerIds[] = {"claude", "codex", "gemini", "antigravity"};
@@ -171,11 +172,15 @@ static bool formatLocalTime(const char *isoUtc, char *out, size_t outSize) {
   return true;
 }
 
+// Calibration marks: top-left, bottom-left, top-right, bottom-right.
+static constexpr int MARK_LEFT = 14;
+static constexpr int MARK_RIGHT = DISPLAY_WIDTH - 15;
+static constexpr int MARK_TOP = 55;
+static constexpr int MARK_BOTTOM = DISPLAY_HEIGHT - 16;
+
 static void drawCalibrationMark(uint8_t index) {
-  static const lv_coord_t x[] = {14, 14, DISPLAY_WIDTH - 15, DISPLAY_WIDTH - 15};
-  static const lv_coord_t y[] = {55, DISPLAY_HEIGHT - 16, 55, DISPLAY_HEIGHT - 16};
-  const lv_coord_t cx = x[index];
-  const lv_coord_t cy = y[index];
+  const int cx = index < 2 ? MARK_LEFT : MARK_RIGHT;
+  const int cy = index % 2 == 0 ? MARK_TOP : MARK_BOTTOM;
   tft.fillRect(0, 35, DISPLAY_WIDTH, DISPLAY_HEIGHT - 35, TFT_BLACK);
   tft.drawFastHLine(cx - 10, cy, 21, TFT_RED);
   tft.drawFastVLine(cx, cy - 10, 21, TFT_RED);
@@ -203,6 +208,14 @@ static void buildTouchCalibration(const uint16_t raw[4][2], uint16_t cal[5]) {
     y0 = (raw[0][1] + raw[2][1]) / 2;
     y1 = (raw[1][1] + raw[3][1]) / 2;
   }
+  // TFT_eSPI wants the raw values at the screen edges, but the marks are inset.
+  // Without this, touches above the top marks (the button) fall off the screen.
+  const int rawPerX = (x1 - x0) * 16 / (MARK_RIGHT - MARK_LEFT);
+  const int rawPerY = (y1 - y0) * 16 / (MARK_BOTTOM - MARK_TOP);
+  x0 -= rawPerX * MARK_LEFT / 16;
+  x1 += rawPerX * (DISPLAY_WIDTH - MARK_RIGHT) / 16;
+  y0 -= rawPerY * MARK_TOP / 16;
+  y1 += rawPerY * (DISPLAY_HEIGHT - MARK_BOTTOM) / 16;
   bool invertX = x0 > x1;
   bool invertY = y0 > y1;
   if (invertX) { const int tmp = x0; x0 = x1; x1 = tmp; }
@@ -272,7 +285,7 @@ static void calibrateOnTouch() {
   uint16_t calibration[5]{};
   tft.fillScreen(TFT_BLACK);
   if (calibrateResistiveTouch(calibration)) {
-    preferences.putBytes("touch-cal", calibration, sizeof(calibration));
+    preferences.putBytes(TOUCH_CAL_KEY, calibration, sizeof(calibration));
     tft.setTouch(calibration);
     useResistiveTouch = true;
     needsCalibration = false;
@@ -318,6 +331,7 @@ static void toggleTheme(lv_event_t *event) {
   nightMode = !nightMode;
   preferences.putBool("night", nightMode);
   applyTheme();
+  Serial.printf("Theme: %s\n", nightMode ? "night" : "day");
 }
 
 static void readTouch(lv_indev_drv_t *driver, lv_indev_data_t *data) {
@@ -334,9 +348,12 @@ static void readTouch(lv_indev_drv_t *driver, lv_indev_data_t *data) {
       pressed = x < DISPLAY_WIDTH && y < DISPLAY_HEIGHT;
     }
   } else if (useResistiveTouch) {
-    pressed = tft.getTouch(&x, &y, 400);
+    pressed = tft.getTouch(&x, &y, 250);
   }
 
+  static bool wasPressed = false;
+  if (pressed && !wasPressed) Serial.printf("Touch at %u,%u\n", x, y);
+  wasPressed = pressed;
   data->state = pressed ? LV_INDEV_STATE_PR : LV_INDEV_STATE_REL;
   if (pressed) {
     data->point.x = x;
@@ -517,9 +534,9 @@ void setup() {
       Serial.println("Touch: XPT2046 did not answer on either known SPI pin map; skipping calibration");
     } else {
       uint16_t calibration[5]{};
-      const size_t storedLength = preferences.getBytesLength("touch-cal");
+      const size_t storedLength = preferences.getBytesLength(TOUCH_CAL_KEY);
       if (storedLength == sizeof(calibration) &&
-          preferences.getBytes("touch-cal", calibration, sizeof(calibration)) == sizeof(calibration)) {
+          preferences.getBytes(TOUCH_CAL_KEY, calibration, sizeof(calibration)) == sizeof(calibration)) {
         tft.setTouch(calibration);
         useResistiveTouch = true;
         Serial.println("Touch: loaded saved XPT2046 calibration");
@@ -560,6 +577,7 @@ void setup() {
   lv_obj_set_style_border_width(themeButton, 1, 0);
   themeButtonLabel = makeLabel(themeButton, "NIGHT", 0, 0, &lv_font_montserrat_10, lv_color_hex(0xFFFFFF));
   lv_obj_center(themeButtonLabel);
+  lv_obj_set_ext_click_area(themeButton, 12);
   lv_obj_add_event_cb(themeButton, toggleTheme, LV_EVENT_CLICKED, nullptr);
 
   for (uint8_t i = 0; i < 4; ++i) createRow(i);
